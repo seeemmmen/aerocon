@@ -1,10 +1,7 @@
 package pl.aerocon.ui;
 
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Random;
-import java.util.Set;
 import java.util.function.Consumer;
 import javafx.event.ActionEvent;
 import javafx.geometry.Insets;
@@ -12,13 +9,15 @@ import javafx.scene.Node;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
 import javafx.stage.Window;
-import pl.aerocon.model.Flight;
+import pl.aerocon.api.AddFlightRequest;
+import pl.aerocon.api.FlightSnapshot;
+import pl.aerocon.api.GenerateTrafficRequest;
 import static pl.aerocon.ui.Ui.*;
 
 public final class SimulationDialogs {
     private SimulationDialogs() {}
 
-    public static void addFlight(Window owner, List<Flight> flights, Consumer<Flight> onAdd,
+    public static void addFlight(Window owner, List<FlightSnapshot> flights, Consumer<AddFlightRequest> onAdd,
                                  Consumer<Consumer<double[]>> pickOnRadar) {
         Dialog<ButtonType> dialog = dialog(owner, "Add Flight to Simulation", "Add Flight");
         TextField callsign = input("", "e.g. LOT281"); callsign.setId("callsign-field");
@@ -30,9 +29,10 @@ public final class SimulationDialogs {
         Label error = text("", "error"); error.setWrapText(true);
         Button pick = button("⌖  Pick on radar", "text-button", () -> {
             dialog.hide();
-            pickOnRadar.accept(position -> {
-                lat.setText(String.format(Locale.ROOT, "%.4f", 51.47 + (.5 - position[1]) * .65));
-                lon.setText(String.format(Locale.ROOT, "%.4f", -.4543 + (position[0] - .5)));
+            pickOnRadar.accept(positionNm -> {
+                double xNm = positionNm[0], zNm = positionNm[1];
+                lat.setText(String.format(Locale.ROOT, "%.4f", 51.47 - zNm / 60.0));
+                lon.setText(String.format(Locale.ROOT, "%.4f", -0.4543 + xNm / 37.5));
                 dialog.show();
             });
         });
@@ -47,7 +47,7 @@ public final class SimulationDialogs {
         VBox content = new VBox(16, text("SIMULATION / NEW TRACK", "eyebrow", "accent"),
             text("Define an aircraft and its initial position in the sector.", "muted"), grid,
             row(8, text("INITIAL COORDINATES", "eyebrow"), spacer(), pick),
-            text("Aircraft will enter the current training simulation at these coordinates.", "note", "tiny"), error);
+            text("Aircraft with destination EGLL will descend and land at sector center.", "note", "tiny"), error);
         content.setPadding(new Insets(8, 20, 0, 20)); content.setPrefWidth(500);
         dialog.getDialogPane().setContent(content);
         Button submit = (Button) dialog.getDialogPane().lookupButton(ButtonType.OK); submit.setId("confirm-flight");
@@ -55,23 +55,26 @@ public final class SimulationDialogs {
             try {
                 String code = callsign.getText().strip().toUpperCase(Locale.ROOT);
                 if (!code.matches("[A-Z]{2,3}[0-9]{1,4}[A-Z]?")) throw new IllegalArgumentException("Use a callsign such as LOT281 or BAW452.");
-                if (flights.stream().anyMatch(f -> f.callsign.equals(code))) throw new IllegalArgumentException("This callsign is already being tracked.");
+                if (flights.stream().anyMatch(f -> f.callsign().equals(code))) throw new IllegalArgumentException("This callsign is already being tracked.");
                 String from = origin.getText().strip().toUpperCase(Locale.ROOT), to = destination.getText().strip().toUpperCase(Locale.ROOT);
                 if (!from.matches("[A-Z]{4}") || !to.matches("[A-Z]{4}")) throw new IllegalArgumentException("Origin and destination must be four-letter ICAO codes.");
                 int alt = integer(altitude, 1000, 60000, "Altitude"), gs = integer(speed, 100, 650, "Groundspeed");
                 int hdg = integer(heading, 0, 359, "Heading");
                 if (!squawk.getText().matches("[0-7]{4}")) throw new IllegalArgumentException("Squawk must contain four digits between 0 and 7.");
                 double latitude = decimal(lat, -90, 90, "Latitude"), longitude = decimal(lon, -180, 180, "Longitude");
-                double x = .5 + longitude + .4543, y = .5 - (latitude - 51.47) / .65;
-                if (x < .04 || x > .96 || y < .04 || y > .96) throw new IllegalArgumentException("Position is outside this training sector. Use Pick on radar.");
+                double xNm = (longitude + 0.4543) * 37.5;
+                double zNm = (51.47 - latitude) * 60.0;
+                if (Math.hypot(xNm, zNm) > 19.0) throw new IllegalArgumentException("Position is outside this training sector. Use Pick on radar.");
                 String aircraft = type.getValue().startsWith("Airbus") ? type.getValue().replace("Airbus ", "") : type.getValue().contains("737") ? "B738" : "B772";
-                onAdd.accept(new Flight(code, "Training flight", aircraft, from, to, alt, gs, hdg, squawk.getText(), x, y, false));
+                boolean inside = "EGLL".equals(to);
+                onAdd.accept(new AddFlightRequest(code, "Training flight", aircraft, from, to, alt, gs, hdg,
+                        squawk.getText(), xNm, zNm, inside, inside ? 0.0 : 20.0, 0.0));
             } catch (IllegalArgumentException ex) { error.setText(ex.getMessage()); event.consume(); }
         });
         dialog.show();
     }
 
-    public static void generate(Window owner, List<Flight> flights, Consumer<String> onDone) {
+    public static void generate(Window owner, Consumer<GenerateTrafficRequest> onGenerate) {
         Dialog<ButtonType> dialog = dialog(owner, "Generate Synthetic Traffic", "Generate Traffic");
         ComboBox<String> scenario = combo("Normal Sector Load", "Normal Sector Load", "High Density", "Conflict Stress Test");
         Slider count = new Slider(1, 50, 12); count.setMajorTickUnit(1); count.setSnapToTicks(true); count.setBlockIncrement(1);
@@ -97,21 +100,9 @@ public final class SimulationDialogs {
         submit.addEventFilter(ActionEvent.ACTION, event -> {
             int n = (int) Math.round(count.getValue());
             if (conflict.isSelected() && n < 2) { error.setText("At least two aircraft are needed for a conflict scenario."); event.consume(); return; }
-            if (clear.isSelected()) flights.clear();
-            Random random = new Random();
-            Set<String> used = new HashSet<>(); flights.forEach(f -> used.add(f.callsign));
-            String[] prefixes = commercial.isSelected() ? new String[]{"BAW", "LOT", "DLH", "KLM", "AFR", "FDX", "SAS", "UAE"} : new String[]{"TST"};
-            for (int i = 0; i < n; i++) {
-                String callsign;
-                do { callsign = prefixes[random.nextInt(prefixes.length)] + (100 + random.nextInt(8900)); } while (!used.add(callsign));
-                boolean danger = conflict.isSelected() && i < 2;
-                double x = .10 + random.nextDouble() * .73, y = .13 + random.nextDouble() * .68;
-                int hdg = random.nextInt(360), altitude = altitudes.isSelected() ? (28 + random.nextInt(12)) * 1000 : 34000;
-                if (danger) { x = i == 0 ? .36 : .59; y = i == 0 ? .35 : .64; hdg = i == 0 ? 90 : 0; altitude = 34000; }
-                flights.add(new Flight(callsign, commercial.isSelected() ? "Synthetic commercial traffic" : "Training flight", "A320", "EGLL", "EHAM", altitude,
-                    420 + random.nextInt(70), hdg, String.format("%04o", random.nextInt(4096)), x, y, danger));
-            }
-            onDone.accept(scenario.getValue() + " · " + n + " aircraft generated");
+            onGenerate.accept(new GenerateTrafficRequest(
+                    scenario.getValue(), n, conflict.isSelected(), altitudes.isSelected(), commercial.isSelected(), clear.isSelected()
+            ));
         });
         dialog.show();
     }

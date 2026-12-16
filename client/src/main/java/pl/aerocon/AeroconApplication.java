@@ -5,16 +5,13 @@ import java.io.File;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.HashMap;
-import java.util.IdentityHashMap;
-import java.util.UUID;
-import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
@@ -30,7 +27,6 @@ import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.geometry.Rectangle2D;
-import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.SnapshotParameters;
 import javafx.scene.control.*;
@@ -39,45 +35,47 @@ import javafx.scene.layout.*;
 import javafx.stage.Screen;
 import javafx.stage.Stage;
 import javafx.util.Duration;
-import pl.aerocon.model.Flight;
-import pl.aerocon.model.Operator;
+import pl.aerocon.api.ConflictSnapshot;
+import pl.aerocon.api.FlightSnapshot;
+import pl.aerocon.api.SimulationControlRequest;
+import pl.aerocon.api.SimulationSnapshot;
 import pl.aerocon.client.HttpAeroconRepository;
-import pl.aerocon.data.AeroconRepository;
+import pl.aerocon.model.Operator;
 import pl.aerocon.ui.AdminView;
 import pl.aerocon.ui.RadarView;
 import pl.aerocon.ui.SimulationDialogs;
 import static pl.aerocon.ui.Ui.*;
 
-/** Aerocon training interface with persistent operators and incident history. */
 public final class AeroconApplication extends Application {
-    private final List<Flight> flights = Flight.demoFlights();
+    private List<FlightSnapshot> flights = List.of();
+    private List<ConflictSnapshot> conflicts = List.of();
     private final BorderPane shell = new BorderPane();
     private final StackPane root = new StackPane(shell);
     private Stage stage;
     private Timeline clock;
     private RadarView radar;
     private VBox flightRows, details, warnings;
-    private Label elapsedLabel, flightCount, trackCount, alertCount, utcClock, statusLabel;
+    private Label elapsedLabel, flightCount, trackCount, alertCount, utcClock, statusLabel, scenarioLabel;
     private Button pauseButton;
-    private Flight selected = flights.getFirst();
+    private ComboBox<String> speedCombo;
+    private boolean updatingControls;
+    private String selectedCallsign;
+    private String vectorFieldCallsign;
+    private TextField vectorInput;
     private boolean running = true, loggedIn, administrator, trajectory;
-    private final Set<String> acknowledgedPairs = new HashSet<>();
-    private double elapsed = 18 * 60 + 42, playback = 1, sweep;
-    private int range = 15;
+    private double elapsed = 18 * 60 + 42, sweep;
+    private int playback = 1, range = 15;
     private String username = "Maya Chen", scenario = "London upper airspace";
     private AdminView adminView;
-    private AeroconRepository repository;
+    private HttpAeroconRepository repository;
     private Operator currentUser;
-    private boolean databaseReady, stopping;
+    private boolean serverReady, stopping, pollingInFlight;
     private Button loginButton, retryDatabase;
     private Label databaseStatus;
     private final ExecutorService databaseWorker = Executors.newSingleThreadExecutor(task -> {
-        Thread thread = new Thread(task, "aerocon-database"); thread.setDaemon(true); return thread;
+        Thread thread = new Thread(task, "aerocon-http"); thread.setDaemon(true); return thread;
     });
-    private final String sessionId = UUID.randomUUID().toString();
-    private final Map<Flight, String> trackKeys = new IdentityHashMap<>();
-    private final Map<String, Long> incidentIds = new HashMap<>();
-    private final Set<String> savingIncidents = new HashSet<>(), failedIncidents = new HashSet<>(), acknowledgingIncidents = new HashSet<>();
+    private final Set<Long> acknowledgingIncidents = new HashSet<>();
 
     public static void main(String[] args) { launch(args); }
 
@@ -95,8 +93,8 @@ public final class AeroconApplication extends Application {
         if (parameters.containsKey("width")) stage.setWidth(Double.parseDouble(parameters.get("width")));
         if (parameters.containsKey("height")) stage.setHeight(Double.parseDouble(parameters.get("height")));
         showLogin();
-        initializeDatabase();
-        clock = new Timeline(new KeyFrame(Duration.seconds(1), e -> tick()));
+        initializeServer();
+        clock = new Timeline(new KeyFrame(Duration.millis(500), e -> pollTick()));
         clock.setCycleCount(Timeline.INDEFINITE); clock.play();
         stage.show(); stage.centerOnScreen();
         root.setFocusTraversable(true); root.requestFocus();
@@ -115,16 +113,16 @@ public final class AeroconApplication extends Application {
         if (repository != null) repository.close();
     }
 
-    private void initializeDatabase() {
-        databaseReady = false; loginButton.setDisable(true);
+    private void initializeServer() {
+        serverReady = false; loginButton.setDisable(true);
         databaseStatus.setText("Connecting to server…"); retryDatabase.setVisible(false); retryDatabase.setManaged(false);
         databaseTask(() -> {
             String serverUrl = System.getProperty("aerocon.server.url",
                     System.getenv().getOrDefault("AEROCON_SERVER_URL", "http://127.0.0.1:7070"));
-            AeroconRepository connected = new HttpAeroconRepository(serverUrl);
+            HttpAeroconRepository connected = new HttpAeroconRepository(serverUrl);
             connected.initialize(); return connected;
         }, connected -> {
-            repository = connected; databaseReady = true; loginButton.setDisable(false);
+            repository = connected; serverReady = true; loginButton.setDisable(false);
             databaseStatus.setText("● Server connected");
         }, failure -> {
             databaseStatus.setText(failure.getMessage()); retryDatabase.setVisible(true); retryDatabase.setManaged(true);
@@ -149,13 +147,13 @@ public final class AeroconApplication extends Application {
         if (!loggedIn) header.getChildren().add(text("SECURE ACCESS GATEWAY", "eyebrow"));
         header.getChildren().add(text("● SYSTEM ONLINE", "badge"));
         if (loggedIn) {
-            alertCount = text("1 ACTIVE ALERT", "badge", "red");
+            alertCount = text("0 ACTIVE ALERTS", "badge");
             if (!administrator) header.getChildren().add(alertCount);
             utcClock = text(utc(), "eyebrow");
             String initials = Arrays.stream(username.strip().split("\\s+")).limit(2).map(part -> part.substring(0, 1)).reduce("", String::concat).toUpperCase(Locale.ROOT);
             header.getChildren().addAll(utcClock, text(initials, "avatar"));
             MenuButton user = new MenuButton(username + "  ⌄"); user.getStyleClass().add("user-menu");
-            MenuItem signOut = new MenuItem("Log out"); signOut.setOnAction(e -> showLogin());
+            MenuItem signOut = new MenuItem("Log out"); signOut.setOnAction(e -> logoutAndShowLogin());
             if (administrator) {
                 MenuItem admin = new MenuItem("Administration"); admin.setOnAction(e -> showAdmin()); user.getItems().add(admin);
             }
@@ -166,8 +164,16 @@ public final class AeroconApplication extends Application {
         return header;
     }
 
+    private void logoutAndShowLogin() {
+        HttpAeroconRepository activeRepo = repository;
+        showLogin();
+        if (activeRepo != null) {
+            databaseTask(() -> { activeRepo.logout(); return true; }, ignored -> {}, ignored -> {});
+        }
+    }
+
     private HBox footer() {
-        HBox footer = row(16, text("AEROCON / ATC SIMULATION"), text("·"), text("BUILD 0.1.0"), spacer(),
+        HBox footer = row(16, text("AEROCON / ATC SIMULATION"), text("·"), text("BUILD 0.2.0"), spacer(),
             text("TRAINING ENVIRONMENT"), text("·"), text("NOT FOR OPERATIONAL USE"));
         footer.setPadding(new Insets(10, 24, 10, 24)); footer.getStyleClass().add("footer"); return footer;
     }
@@ -176,13 +182,15 @@ public final class AeroconApplication extends Application {
         currentUser = null;
         if (adminView != null) { adminView.shutdown(); adminView = null; }
         loggedIn = false; radar = null; flightRows = null; warnings = null; details = null;
+        vectorFieldCallsign = null; vectorInput = null;
         shell.setTop(header(""));
         Label hero = text("Clarity in every\ncontrolled airspace.", "hero-title");
         Label copy = text("Monitor movement. Anticipate conflict. Maintain separation.\nOne coordinated view of the airspace.", "hero-copy");
-        List<Flight> preview = new ArrayList<>();
-        preview.add(new Flight("AEROCON / SECTOR 07", "", "", "", "", 34000, 450, 65, "", .44, .46, false));
+        List<FlightSnapshot> preview = List.of(new FlightSnapshot(
+                "AEROCON / SECTOR 07", "", "", "", "", "", -1.5, -1.0, 34000, 450, 65, 0, false, 20, 0, null, "CRUISE", false
+        ));
         RadarView previewRadar = new RadarView(preview, f -> {}); previewRadar.setMinHeight(230); previewRadar.setPrefHeight(340);
-        previewRadar.setSelected(preview.getFirst()); previewRadar.setTrajectoryVisible(true);
+        previewRadar.setSelectedCallsign(preview.getFirst().callsign()); previewRadar.setTrajectoryVisible(true);
         VBox.setVgrow(previewRadar, Priority.ALWAYS);
         HBox features = row(22, text("◎  Live surveillance", "muted", "tiny"), text("⌁  Conflict detection", "muted", "tiny"), text("◇  Role-based access", "muted", "tiny"));
         VBox left = new VBox(22, text("—  AIR TRAFFIC CONTROL / SIMULATION SUITE", "eyebrow", "accent"), hero, copy, previewRadar, features);
@@ -201,9 +209,9 @@ public final class AeroconApplication extends Application {
         Label error = text("", "error"); error.setWrapText(true); error.setManaged(false);
         Button submit = new Button("→  Log In"); submit.getStyleClass().add("primary-button");
         loginButton = submit;
-        submit.setDisable(!databaseReady);
+        submit.setDisable(!serverReady);
         submit.setOnAction(event -> {
-            if (!databaseReady) return;
+            if (!serverReady) return;
             submit.setDisable(true); submit.setText("Signing in…"); error.setText(""); error.setManaged(false);
             String loginValue = login.getText(), requestedRole = role.getValue();
             char[] secret = password.getText().toCharArray();
@@ -224,9 +232,9 @@ public final class AeroconApplication extends Application {
         });
         submit.setId("login-button"); submit.setMaxWidth(Double.MAX_VALUE); submit.setDefaultButton(true);
         Label authorized = text("♙  Authorized personnel only. Your account must be\n     enabled for the selected role.", "muted", "tiny");
-        databaseStatus = text(databaseReady ? "● Server connected" : "Connecting to server…", "muted", "tiny");
+        databaseStatus = text(serverReady ? "● Server connected" : "Connecting to server…", "muted", "tiny");
         databaseStatus.setWrapText(true); databaseStatus.setId("database-status");
-        retryDatabase = button("Retry server connection", "text-button", this::initializeDatabase);
+        retryDatabase = button("Retry server connection", "text-button", this::initializeServer);
         retryDatabase.setVisible(false); retryDatabase.setManaged(false);
         VBox form = new VBox(20,
             text("01 / OPERATOR ACCESS", "eyebrow", "accent"),
@@ -249,9 +257,9 @@ public final class AeroconApplication extends Application {
 
     private void showRadar() {
         shell.setTop(header("Controller workspace"));
-        radar = new RadarView(flights, this::selectFlight); radar.setSelected(selected); radar.setRange(range);
+        radar = new RadarView(flights, this::selectFlight); radar.setSelectedCallsign(selectedCallsign); radar.setRange(range);
         radar.setTrajectoryVisible(trajectory);
-        VBox left = new VBox(16, simulationControls(), trackedFlights(), row(5, text("↔", "accent"), text("FEED CONNECTED / 24 MS", "eyebrow")));
+        VBox left = new VBox(16, simulationControls(), trackedFlights(), row(5, text("↔", "accent"), text("SERVER SYNC / 500 MS", "eyebrow")));
         left.setPrefWidth(210); left.setMinWidth(195); left.setMaxWidth(210);
         VBox center = radarPanel(); HBox.setHgrow(center, Priority.ALWAYS);
         warnings = new VBox(0); warnings.getStyleClass().add("panel");
@@ -265,7 +273,9 @@ public final class AeroconApplication extends Application {
         if (administrator) heading.getChildren().add(button("Administration →", "secondary-button", this::showAdmin));
         VBox workspace = new VBox(22, heading, body); workspace.setPadding(new Insets(24));
         workspace.setMinHeight(680);
-        shell.setCenter(responsiveScroll(workspace)); refreshFlights();
+        shell.setCenter(responsiveScroll(workspace));
+        refreshFlights();
+        pollSimulation();
     }
 
     private ScrollPane responsiveScroll(Region content) {
@@ -278,30 +288,36 @@ public final class AeroconApplication extends Application {
     private VBox simulationControls() {
         statusLabel = text(running ? "● RUNNING" : "Ⅱ PAUSED", "badge");
         Button add = button("＋  Add Flight", "primary-button", this::openAddFlight); add.setId("add-flight"); add.setMaxWidth(Double.MAX_VALUE);
-        Button generate = button("▤  Generate Test Data", "secondary-button", () -> SimulationDialogs.generate(stage, flights, value -> {
-            scenario = value.split(" · ")[0];
-            acknowledgedPairs.removeIf(pair -> !currentPairKeys().contains(pair));
-            if (!flights.contains(selected)) selected = flights.isEmpty() ? null : flights.getFirst();
-            showRadar(); notice(value);
-        })); generate.setId("generate-traffic"); generate.setMaxWidth(Double.MAX_VALUE);
-        pauseButton = button(running ? "Ⅱ  Pause" : "▷  Resume", "secondary-button", () -> {
-            running = !running; pauseButton.setText(running ? "Ⅱ  Pause" : "▷  Resume"); statusLabel.setText(running ? "● RUNNING" : "Ⅱ PAUSED");
-        }); pauseButton.setId("pause-simulation"); pauseButton.setMaxWidth(Double.MAX_VALUE);
-        ComboBox<String> speed = new ComboBox<>(); speed.getItems().addAll("1×", "2×", "4×", "8×"); speed.setValue((int) playback + "×");
-        speed.setOnAction(e -> playback = Integer.parseInt(speed.getValue().substring(0, 1)));
-        speed.setPrefWidth(66); speed.setMinWidth(66); speed.getStyleClass().add("compact-combo");
+        Button generate = button("▤  Generate Test Data", "secondary-button", () -> SimulationDialogs.generate(stage, req ->
+            databaseTask(() -> repository.generateTraffic(req), snapshot -> {
+                applySnapshot(snapshot);
+                notice(snapshot.scenario() + " · " + req.count() + " aircraft generated");
+            }, failure -> notice(failure.getMessage()))
+        )); generate.setId("generate-traffic"); generate.setMaxWidth(Double.MAX_VALUE);
+        pauseButton = button(running ? "Ⅱ  Pause" : "▷  Resume", "secondary-button", () ->
+            databaseTask(() -> repository.controlSimulation(new SimulationControlRequest(!running, null)),
+                    this::applySnapshot, failure -> notice(failure.getMessage()))
+        ); pauseButton.setId("pause-simulation"); pauseButton.setMaxWidth(Double.MAX_VALUE);
+        speedCombo = new ComboBox<>(); speedCombo.getItems().addAll("1×", "2×", "4×", "8×"); speedCombo.setValue(playback + "×");
+        speedCombo.setOnAction(e -> {
+            if (updatingControls || speedCombo.getValue() == null) return;
+            int selectedSpeed = Integer.parseInt(speedCombo.getValue().substring(0, 1));
+            databaseTask(() -> repository.controlSimulation(new SimulationControlRequest(null, selectedSpeed)),
+                    this::applySnapshot, failure -> notice(failure.getMessage()));
+        });
+        speedCombo.setPrefWidth(66); speedCombo.setMinWidth(66); speedCombo.getStyleClass().add("compact-combo");
         elapsedLabel = text(elapsed(), "mono", "tiny");
-        Label scenarioLabel = text(scenario, "field-label"); scenarioLabel.setWrapText(true);
+        scenarioLabel = text(scenario, "field-label"); scenarioLabel.setWrapText(true);
         VBox box = panel(text("SIMULATION CONTROLS", "eyebrow"), statusLabel,
             new VBox(5, text("CURRENT SCENARIO", "eyebrow"), scenarioLabel, text("SIM-007 / TRAINING", "eyebrow")),
             add, generate, pauseButton,
-            row(6, text("Playback speed", "muted", "tiny"), spacer(), speed),
+            row(6, text("Playback speed", "muted", "tiny"), spacer(), speedCombo),
             row(6, text("Elapsed", "muted", "tiny"), spacer(), elapsedLabel));
         box.setSpacing(10); box.setPadding(new Insets(15)); return box;
     }
 
     private VBox trackedFlights() {
-        trackCount = text("08", "eyebrow", "accent");
+        trackCount = text("00", "eyebrow", "accent");
         flightRows = new VBox(3);
         ScrollPane scroll = new ScrollPane(flightRows); scroll.setFitToWidth(true); scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
         scroll.setMinHeight(120); VBox.setVgrow(scroll, Priority.ALWAYS);
@@ -323,86 +339,105 @@ public final class AeroconApplication extends Application {
         container.setMinWidth(380); return container;
     }
 
+    private void applySnapshot(SimulationSnapshot snapshot) {
+        if (snapshot == null || !loggedIn) return;
+        this.flights = snapshot.flights() == null ? List.of() : snapshot.flights();
+        this.conflicts = snapshot.conflicts() == null ? List.of() : snapshot.conflicts();
+        this.running = snapshot.running();
+        this.playback = snapshot.playbackSpeed();
+        this.elapsed = snapshot.elapsedSeconds();
+        if (snapshot.scenario() != null) this.scenario = snapshot.scenario();
+        if (selectedCallsign == null || flights.stream().noneMatch(f -> f.callsign().equals(selectedCallsign))) {
+            selectedCallsign = flights.isEmpty() ? null : flights.getFirst().callsign();
+        }
+        if (radar != null) {
+            radar.setSelectedCallsign(selectedCallsign);
+            radar.updateState(flights, conflicts);
+        }
+        syncControls();
+        refreshFlights();
+    }
+
+    private void syncControls() {
+        if (pauseButton == null) return;
+        updatingControls = true;
+        try {
+            pauseButton.setText(running ? "Ⅱ  Pause" : "▷  Resume");
+            statusLabel.setText(running ? "● RUNNING" : "Ⅱ PAUSED");
+            String speedText = playback + "×";
+            if (!Objects.equals(speedCombo.getValue(), speedText)) speedCombo.setValue(speedText);
+            elapsedLabel.setText(elapsed());
+            scenarioLabel.setText(scenario);
+        } finally {
+            updatingControls = false;
+        }
+    }
+
     private void refreshFlights() {
         if (flightRows == null || !loggedIn) return;
         flightRows.getChildren().clear();
-        for (Flight flight : flights) {
-            Label callsign = text(flight.callsign, "mono", "tiny", flight.conflict ? "red-text" : "");
+        for (FlightSnapshot flight : flights) {
+            Label callsign = text(flight.callsign(), "mono", "tiny", flight.conflict() ? "red-text" : "");
             HBox item = row(4, callsign, spacer(), text(flight.flightLevel(), "eyebrow")); item.setPadding(new Insets(5, 8, 5, 8));
-            item.getStyleClass().add("flight-row"); if (flight == selected) item.getStyleClass().add("selected");
+            item.getStyleClass().add("flight-row"); if (Objects.equals(flight.callsign(), selectedCallsign)) item.getStyleClass().add("selected");
             item.setOnMouseClicked(e -> selectFlight(flight)); flightRows.getChildren().add(item);
         }
         trackCount.setText(String.format("%02d", flights.size()));
-        int pairs = conflictFlights().size() / 2;
-        flightCount.setText(String.format("%02d ACTIVE FLIGHTS     %02d CONFLICT PAIRS", flights.size(), pairs));
-        int active = (int) currentPairKeys().stream().filter(key -> !acknowledgedPairs.contains(key)).count();
-        if (alertCount != null) { alertCount.setText(active + " ACTIVE ALERT" + (active == 1 ? "" : "S")); alertCount.getStyleClass().remove("red"); if (active > 0) alertCount.getStyleClass().add("red"); }
-        renderWarnings(); renderDetails(); if (radar != null) radar.redraw();
+        flightCount.setText(String.format("%02d ACTIVE FLIGHTS     %02d CONFLICT PAIRS", flights.size(), conflicts.size()));
+        int active = (int) conflicts.stream().filter(c -> !c.acknowledged()).count();
+        if (alertCount != null) {
+            alertCount.setText(active + " ACTIVE ALERT" + (active == 1 ? "" : "S"));
+            alertCount.getStyleClass().remove("red");
+            if (active > 0) alertCount.getStyleClass().add("red");
+        }
+        renderWarnings(); renderDetails();
+        if (radar != null) radar.redraw();
     }
 
-    private List<Flight> conflictFlights() { return flights.stream().filter(f -> f.conflict).toList(); }
-
-    private Set<String> currentPairKeys() {
-        List<Flight> conflicts = conflictFlights(); Set<String> keys = new HashSet<>();
-        for (int i = 0; i + 1 < conflicts.size(); i += 2) keys.add(pairKey(conflicts.get(i), conflicts.get(i + 1)));
-        return keys;
-    }
-
-    private String pairKey(Flight first, Flight second) {
-        return trackKeys.computeIfAbsent(first, ignored -> UUID.randomUUID().toString()) + "/"
-            + trackKeys.computeIfAbsent(second, ignored -> UUID.randomUUID().toString());
-    }
-
-    private void saveConflict(String pair, Flight first, Flight second) {
-        if (!databaseReady || !loggedIn || savingIncidents.contains(pair) || incidentIds.containsKey(pair)) return;
-        savingIncidents.add(pair); failedIncidents.remove(pair);
-        databaseTask(() -> repository.recordConflict(sessionId + "/" + pair, first.callsign, second.callsign), incident -> {
-            savingIncidents.remove(pair); incidentIds.put(pair, incident.id());
-            if (incident.status().equals("Acknowledged")) acknowledgedPairs.add(pair);
-            refreshFlights();
+    private void acknowledgeConflict(long incidentId) {
+        if (currentUser == null || acknowledgingIncidents.contains(incidentId)) return;
+        acknowledgingIncidents.add(incidentId); refreshFlights();
+        String actor = currentUser.username();
+        databaseTask(() -> { repository.acknowledgeIncident(incidentId, actor); return repository.fetchSimulationState(); }, snapshot -> {
+            acknowledgingIncidents.remove(incidentId);
+            applySnapshot(snapshot);
             if (adminView != null) adminView.refresh();
+            notice("Conflict warning acknowledged and saved");
         }, failure -> {
-            savingIncidents.remove(pair); failedIncidents.add(pair); refreshFlights(); notice(failure.getMessage());
+            acknowledgingIncidents.remove(incidentId); refreshFlights(); notice(failure.getMessage());
         });
     }
 
-    private void acknowledgeConflict(String pair) {
-        Long id = incidentIds.get(pair);
-        if (id == null || currentUser == null || acknowledgingIncidents.contains(pair)) return;
-        acknowledgingIncidents.add(pair); refreshFlights();
-        String actor = currentUser.username();
-        databaseTask(() -> { repository.acknowledgeIncident(id, actor); return true; }, ignored -> {
-            acknowledgingIncidents.remove(pair); acknowledgedPairs.add(pair); refreshFlights();
-            if (adminView != null) adminView.refresh(); notice("Conflict warning acknowledged and saved");
-        }, failure -> { acknowledgingIncidents.remove(pair); refreshFlights(); notice(failure.getMessage()); });
+    private void selectFlight(FlightSnapshot flight) {
+        selectedCallsign = flight == null ? null : flight.callsign();
+        if (radar != null) radar.setSelectedCallsign(selectedCallsign);
+        refreshFlights();
     }
 
-    private void selectFlight(Flight flight) {
-        selected = flight; if (radar != null) radar.setSelected(flight); refreshFlights();
+    private FlightSnapshot selectedFlight() {
+        if (selectedCallsign == null) return null;
+        return flights.stream().filter(f -> f.callsign().equals(selectedCallsign)).findFirst().orElse(null);
     }
 
     private void renderWarnings() {
-        warnings.getChildren().clear(); List<Flight> conflicts = conflictFlights();
-        HBox title = row(8, text("△", "red-text"), text("Collision warnings", "section-title"), spacer(), text(String.format("%02d", conflicts.size() / 2), "eyebrow", "red-text"));
+        warnings.getChildren().clear();
+        HBox title = row(8, text("△", "red-text"), text("Collision warnings", "section-title"), spacer(), text(String.format("%02d", conflicts.size()), "eyebrow", "red-text"));
         title.setPadding(new Insets(16)); warnings.getChildren().add(title);
-        if (conflicts.size() < 2) {
+        if (conflicts.isEmpty()) {
             Label empty = text("No conflict scenarios active.\nAll training tracks are clear.", "muted"); empty.setPadding(new Insets(0, 16, 20, 16)); warnings.getChildren().add(empty); return;
         }
-        for (int i = 0; i + 1 < conflicts.size(); i += 2) {
-            Flight a = conflicts.get(i), b = conflicts.get(i + 1);
-            String pair = pairKey(a, b); boolean acknowledged = acknowledgedPairs.contains(pair);
-            if (!incidentIds.containsKey(pair) && !failedIncidents.contains(pair)) saveConflict(pair, a, b);
-            boolean saved = incidentIds.containsKey(pair), saving = savingIncidents.contains(pair) || acknowledgingIncidents.contains(pair);
-            String action = acknowledged ? "✓  Acknowledged" : saving ? "Saving…" : saved ? "Acknowledge →" : "Retry saving";
-            Button ack = button(action, "text-button", () -> {
-                if (incidentIds.containsKey(pair)) acknowledgeConflict(pair);
-                else { saveConflict(pair, a, b); refreshFlights(); }
-            });
+        for (ConflictSnapshot conflict : conflicts) {
+            boolean acknowledged = conflict.acknowledged();
+            boolean saving = acknowledgingIncidents.contains(conflict.incidentId());
+            String action = acknowledged ? "✓  Acknowledged" : saving ? "Saving…" : "Acknowledge →";
+            Button ack = button(action, "text-button", () -> acknowledgeConflict(conflict.incidentId()));
             ack.setId("acknowledge-warning"); ack.setDisable(acknowledged || saving);
+            int secs = Math.max(0, conflict.timeToCpaSec());
             VBox card = new VBox(12,
                 row(4, text("FLIGHT PAIR", "eyebrow"), spacer(), text("TIME TO CPA", "eyebrow")),
-                row(8, new VBox(4, text(a.callsign, "mono"), text(b.callsign, "mono")), spacer(), text("01:08", "warning-time")),
-                text("Predicted loss of separation\nCPA 0.8 NM / 400 ft vertical", "tiny"),
+                row(8, new VBox(4, text(conflict.callsignA(), "mono"), text(conflict.callsignB(), "mono")), spacer(),
+                        text(String.format("%02d:%02d", secs / 60, secs % 60), "warning-time")),
+                text(String.format(Locale.US, "Predicted loss of separation\nCPA %.1f NM / %d ft vertical", conflict.minHorizontalNm(), conflict.minVerticalFt()), "tiny"),
                 row(4, text(acknowledged ? "● ACKNOWLEDGED" : "● CRITICAL", "eyebrow", acknowledged ? "accent" : "red-text"), spacer(), ack));
             card.getStyleClass().add("warning-card"); if (acknowledged) card.getStyleClass().add("acknowledged"); warnings.getChildren().add(card);
         }
@@ -412,32 +447,65 @@ public final class AeroconApplication extends Application {
     private void renderDetails() {
         details.getChildren().clear();
         details.getChildren().add(row(6, text("Flight details", "section-title"), spacer(), text("SELECTED", "eyebrow", "accent")));
-        if (selected == null) { details.getChildren().add(text("Select an aircraft on the radar.", "muted")); return; }
-        Flight f = selected;
-        HBox identity = row(6, text(f.callsign, "title", "mono"), spacer());
-        if (f.conflict) identity.getChildren().add(text("● CONFLICT", "badge", "red"));
-        HBox route = row(6, text(f.origin, "mono"), spacer(), text("→", "accent"), spacer(), text(f.destination, "mono")); route.getStyleClass().add("route");
+        FlightSnapshot f = selectedFlight();
+        if (f == null) { details.getChildren().add(text("Select an aircraft on the radar.", "muted")); return; }
+        HBox identity = row(6, text(f.callsign(), "title", "mono"), spacer());
+        if (f.conflict()) identity.getChildren().add(text("● CONFLICT", "badge", "red"));
+        else identity.getChildren().add(text(f.phase(), "eyebrow", "accent"));
+        HBox route = row(6, text(f.origin(), "mono"), spacer(), text("→", "accent"), spacer(), text(f.destination(), "mono")); route.getStyleClass().add("route");
         GridPane values = new GridPane(); values.setHgap(16); values.setVgap(18);
         for (int i = 0; i < 2; i++) { ColumnConstraints c = new ColumnConstraints(); c.setPercentWidth(50); values.getColumnConstraints().add(c); }
-        values.add(detail("Altitude", String.format(Locale.US, "%,d ft", f.altitude)), 0, 0);
-        values.add(detail("Groundspeed", f.speed + " kt"), 1, 0);
-        values.add(detail("Heading", String.format("%03d°", f.heading)), 0, 1);
-        values.add(detail("Vertical rate", "0 ft/min"), 1, 1);
-        Button path = button(trajectory ? "⌁  Hide flight trajectory" : "⌁  View flight trajectory", "secondary-button", () -> { trajectory = !trajectory; radar.setTrajectoryVisible(trajectory); renderDetails(); });
+        values.add(detail("Altitude", String.format(Locale.US, "%,d ft", f.altitudeFt())), 0, 0);
+        values.add(detail("Groundspeed", f.speedKt() + " kt"), 1, 0);
+        values.add(detail("Heading", String.format("%03d°", f.headingDeg())), 0, 1);
+        values.add(detail("Vertical rate", String.format(Locale.US, "%,d ft/min", f.verticalRateFpm())), 1, 1);
+
+        if (vectorInput == null || !Objects.equals(vectorFieldCallsign, f.callsign())) {
+            vectorInput = input(f.assignedHeadingDeg() == null ? "" : String.valueOf(f.assignedHeadingDeg()), "0–359°");
+            vectorInput.setId("vector-heading-field");
+            vectorInput.setPrefWidth(82);
+            vectorFieldCallsign = f.callsign();
+        }
+        Button setVector = button("Set", "primary-button", () -> {
+            String raw = vectorInput.getText().strip();
+            try {
+                int hdg = Integer.parseInt(raw);
+                databaseTask(() -> repository.assignVector(f.callsign(), hdg), snapshot -> {
+                    applySnapshot(snapshot); notice(f.callsign() + " vectored to " + String.format("%03d°", hdg));
+                }, failure -> notice(failure.getMessage()));
+            } catch (NumberFormatException ex) { notice("Enter a heading from 0 to 359."); }
+        });
+        Button clearVector = button("Resume", "secondary-button", () ->
+            databaseTask(() -> repository.assignVector(f.callsign(), null), snapshot -> {
+                vectorInput.clear(); applySnapshot(snapshot); notice(f.callsign() + " resumed own navigation");
+            }, failure -> notice(failure.getMessage()))
+        );
+        clearVector.setDisable(f.assignedHeadingDeg() == null);
+        HBox vectorRow = row(6, vectorInput, setVector, clearVector);
+        VBox vectorBox = new VBox(6, text("ATC VECTOR (HEADING)", "eyebrow"), vectorRow);
+
+        Button path = button(trajectory ? "⌁  Hide flight trajectory" : "⌁  View flight trajectory", "secondary-button", () -> {
+            trajectory = !trajectory; radar.setTrajectoryVisible(trajectory); renderDetails();
+        });
         path.setMaxWidth(Double.MAX_VALUE); path.setId("view-trajectory");
-        details.getChildren().addAll(identity, text(f.airline + " / " + f.type, "muted", "tiny"), route, values,
-            row(6, text("Squawk / Flight rules", "muted", "tiny"), spacer(), text(f.squawk + " / IFR", "mono", "tiny")), path);
+        details.getChildren().addAll(identity, text(f.airline() + " / " + f.type(), "muted", "tiny"), route, values,
+            row(6, text("Squawk / Flight rules", "muted", "tiny"), spacer(), text(f.squawk() + " / IFR", "mono", "tiny")),
+            vectorBox, path);
     }
 
     private VBox detail(String caption, String value) { return new VBox(7, text(caption, "muted", "tiny"), text(value, "detail-value")); }
 
     private void openAddFlight() {
-        SimulationDialogs.addFlight(stage, flights, flight -> {
-            flights.add(flight); selectFlight(flight); notice(flight.callsign + " added to simulation");
-        }, picker -> {
-            notice("Click a position on the radar for the new aircraft");
-            radar.setPicking(picker);
-        });
+        SimulationDialogs.addFlight(stage, flights, req ->
+            databaseTask(() -> repository.addFlight(req), snapshot -> {
+                selectedCallsign = req.callsign();
+                applySnapshot(snapshot);
+                notice(req.callsign() + " added to simulation");
+            }, failure -> notice(failure.getMessage())),
+            picker -> {
+                notice("Click a position on the radar for the new aircraft");
+                radar.setPicking(picker);
+            });
     }
 
     private void showAdmin() {
@@ -456,16 +524,25 @@ public final class AeroconApplication extends Application {
         PauseTransition hide = new PauseTransition(Duration.seconds(4)); hide.setOnFinished(e -> root.getChildren().remove(toast)); hide.play();
     }
 
-    private void tick() {
+    private void pollTick() {
         if (utcClock != null) utcClock.setText(utc());
-        if (!loggedIn || !running) return;
-        elapsed += playback; sweep = (sweep + 5 * playback) % 360;
-        for (Flight f : flights) {
-            double distance = f.speed / 450.0 * .00055 * playback;
-            f.x += Math.sin(Math.toRadians(f.heading)) * distance; f.y -= Math.cos(Math.toRadians(f.heading)) * distance;
-            if (f.x > .97) f.x = .03; if (f.x < .03) f.x = .97; if (f.y > .97) f.y = .03; if (f.y < .03) f.y = .97;
+        if (!loggedIn || radar == null) return;
+        if (running) {
+            sweep = (sweep + 2.5 * playback) % 360;
+            radar.setSweep(sweep);
         }
-        if (radar != null) { radar.setSweep(sweep); elapsedLabel.setText(elapsed()); }
+        pollSimulation();
+    }
+
+    private void pollSimulation() {
+        if (!loggedIn || !serverReady || repository == null || pollingInFlight) return;
+        pollingInFlight = true;
+        databaseTask(repository::fetchSimulationState, snapshot -> {
+            pollingInFlight = false;
+            applySnapshot(snapshot);
+        }, failure -> {
+            pollingInFlight = false;
+        });
     }
 
     private String elapsed() { int t = (int) elapsed; return String.format("%02d:%02d:%02d", t / 3600, t / 60 % 60, t % 60); }

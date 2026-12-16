@@ -15,6 +15,7 @@ import pl.aerocon.data.DatabaseConfig;
 import pl.aerocon.data.JdbcAeroconRepository;
 import pl.aerocon.model.Operator;
 
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
@@ -24,10 +25,13 @@ public final class AeroconServer {
 
     private final AeroconRepository repository;
     private final SessionManager sessions;
-
-    public AeroconServer(AeroconRepository repository, SessionManager sessions) {
+    private final SimulationEngine engine;
+    private final BlackBoxLogger blackBox;
+    public AeroconServer(AeroconRepository repository, SessionManager sessions, SimulationEngine engine, BlackBoxLogger blackBox) {
         this.repository = repository;
         this.sessions = sessions;
+        this.engine = engine;
+        this.blackBox = blackBox;
     }
 
     public static void main(String[] args) {
@@ -35,7 +39,14 @@ public final class AeroconServer {
         JdbcAeroconRepository repository = new JdbcAeroconRepository(config);
         repository.initialize();
         SessionManager sessions = new SessionManager();
-        AeroconServer server = new AeroconServer(repository, sessions);
+        ObjectMapper mapper = new ObjectMapper()
+                .registerModule(new JavaTimeModule())
+                .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        BlackBoxLogger blackBox = new BlackBoxLogger(Path.of("logs"), SimulationEngine.newSessionId(), mapper);
+        SimulationEngine engine = new SimulationEngine(repository, blackBox);
+        engine.start();
+        Runtime.getRuntime().addShutdownHook(new Thread(engine::close));
+        AeroconServer server = new AeroconServer(repository, sessions, engine, blackBox);
         server.createApp().start(DEFAULT_PORT);
 
     }
@@ -137,9 +148,56 @@ public final class AeroconServer {
             SessionManager.Session session = requireSession(ctx, null);
             long id = ctx.pathParamAsClass("id", Long.class).get();
             repository.acknowledgeIncident(id, session.username());
+            engine.markIncidentAcknowledged(id);
             ctx.status(204);
         });
 
+        app.get("/api/simulation/state", ctx -> {
+            requireSession(ctx, null);
+            ctx.json(engine.snapshot());
+        });
+
+        app.post("/api/simulation/control", ctx -> {
+            SessionManager.Session session = requireSession(ctx, null);
+            SimulationControlRequest req = ctx.bodyAsClass(SimulationControlRequest.class);
+            ctx.json(engine.control(req, session.username()));
+        });
+
+        app.post("/api/simulation/flights", ctx -> {
+            SessionManager.Session session = requireSession(ctx, null);
+            AddFlightRequest req = ctx.bodyAsClass(AddFlightRequest.class);
+            ctx.json(engine.addFlight(req, session.username()));
+        });
+
+        app.post("/api/simulation/generate", ctx -> {
+            SessionManager.Session session = requireSession(ctx, null);
+            GenerateTrafficRequest req = ctx.bodyAsClass(GenerateTrafficRequest.class);
+            ctx.json(engine.generateTraffic(req, session.username()));
+        });
+
+        app.post("/api/simulation/flights/{callsign}/vector", ctx -> {
+            SessionManager.Session session = requireSession(ctx, null);
+            String callsign = ctx.pathParam("callsign");
+            AssignVectorRequest req = ctx.bodyAsClass(AssignVectorRequest.class);
+            ctx.json(engine.assignVector(callsign, req.headingDeg(), session.username()));
+        });
+
+        app.get("/api/blackbox/sessions", ctx -> {
+            requireSession(ctx, "Admin");
+            ctx.json(blackBox.listSessions());
+        });
+
+        app.get("/api/blackbox/sessions/{sessionId}", ctx -> {
+            requireSession(ctx, "Admin");
+            String sessionId = ctx.pathParam("sessionId");
+            Optional<String> content = blackBox.readSession(sessionId);
+            if (content.isEmpty()) {
+                ctx.status(404).json(new ApiError("Black-box session not found."));
+                return;
+            }
+            ctx.contentType("application/x-ndjson").result(content.get());
+        });
+        
 
 
         return app;

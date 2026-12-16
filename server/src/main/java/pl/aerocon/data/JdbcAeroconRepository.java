@@ -10,7 +10,6 @@ import java.util.*;
 import pl.aerocon.model.Incident;
 import pl.aerocon.model.Operator;
 
-/** Small JDBC repository. Each operation owns its connection and transaction. */
 public final class JdbcAeroconRepository implements AeroconRepository {
     private static final DateTimeFormatter LAST_ACTIVE = DateTimeFormatter.ofPattern("dd MMM yyyy · HH:mm 'UTC'", Locale.ENGLISH).withZone(ZoneOffset.UTC);
     private final DatabaseConfig config;

@@ -2,6 +2,7 @@
 .tools/
 target/
 tmp/
+logs/
 
 # Machine-specific database credentials and local exports
 /config/database.properties

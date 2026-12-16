@@ -9,12 +9,14 @@ import javafx.scene.shape.ArcType;
 import javafx.scene.text.Font;
 import javafx.scene.text.FontWeight;
 import javafx.scene.text.TextAlignment;
-import pl.aerocon.model.Flight;
+import pl.aerocon.api.ConflictSnapshot;
+import pl.aerocon.api.FlightSnapshot;
 
 import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.function.Consumer;
 
-/** A vector radar surface. Flight positions use normalized sector coordinates. */
 public final class RadarView extends Region {
     private static final Color BACKGROUND = Color.web("#091827");
     private static final Color GRID = Color.web("#112b39");
@@ -22,18 +24,18 @@ public final class RadarView extends Region {
     private static final Color MUTED = Color.web("#71889b");
     private static final Color CYAN = Color.web("#00dbc1");
     private static final Color RED = Color.web("#ed2863");
-    private static final double BASE_RANGE = 15.0;
 
     private final Canvas canvas = new Canvas();
-    private final List<Flight> flights;
-    private final Consumer<Flight> onSelect;
-    private Flight selected;
+    private List<FlightSnapshot> flights;
+    private List<ConflictSnapshot> conflicts = List.of();
+    private final Consumer<FlightSnapshot> onSelect;
+    private String selectedCallsign;
     private Consumer<double[]> picker;
     private int range = 15;
     private boolean trajectoryVisible;
     private double sweep = 32;
 
-    public RadarView(List<Flight> flights, Consumer<Flight> onSelect) {
+    public RadarView(List<FlightSnapshot> flights, Consumer<FlightSnapshot> onSelect) {
         this.flights = flights;
         this.onSelect = onSelect;
         getChildren().add(canvas);
@@ -41,16 +43,17 @@ public final class RadarView extends Region {
         setPrefSize(720, 640);
         canvas.setOnMouseClicked(event -> {
             if (picker != null) {
-                double x = clamp(.5 + (event.getX() - canvas.getWidth() / 2) / worldWidth(), .05, .95);
-                double y = clamp(.5 + (event.getY() - canvas.getHeight() / 2) / worldHeight(), .05, .95);
+                double ppm = pixelsPerNm();
+                double xNm = clamp((event.getX() - canvas.getWidth() / 2) / ppm, -18.0, 18.0);
+                double zNm = clamp((event.getY() - canvas.getHeight() / 2) / ppm, -18.0, 18.0);
                 Consumer<double[]> callback = picker;
                 picker = null;
                 canvas.setCursor(Cursor.DEFAULT);
-                callback.accept(new double[]{x, y});
+                callback.accept(new double[]{xNm, zNm});
             } else {
-                Flight hit = hitFlight(event.getX(), event.getY());
+                FlightSnapshot hit = hitFlight(event.getX(), event.getY());
                 if (hit != null) {
-                    selected = hit;
+                    selectedCallsign = hit.callsign();
                     redraw();
                     onSelect.accept(hit);
                 }
@@ -60,8 +63,14 @@ public final class RadarView extends Region {
                 : hitFlight(event.getX(), event.getY()) != null ? Cursor.HAND : Cursor.DEFAULT));
     }
 
-    public void setSelected(Flight flight) {
-        selected = flight;
+    public void updateState(List<FlightSnapshot> flights, List<ConflictSnapshot> conflicts) {
+        this.flights = flights == null ? List.of() : flights;
+        this.conflicts = conflicts == null ? List.of() : conflicts;
+        redraw();
+    }
+
+    public void setSelectedCallsign(String callsign) {
+        selectedCallsign = callsign;
         redraw();
     }
 
@@ -80,7 +89,6 @@ public final class RadarView extends Region {
         redraw();
     }
 
-    /** Installs a one-shot callback for selecting the initial position of a new flight. */
     public void setPicking(Consumer<double[]> picker) {
         this.picker = picker;
         canvas.setCursor(picker == null ? Cursor.DEFAULT : Cursor.CROSSHAIR);
@@ -110,8 +118,8 @@ public final class RadarView extends Region {
 
         drawGrid(g, width, height);
         drawScope(g, width, height);
-        drawConflict(g, width, height);
-        for (Flight flight : flights) drawFlight(g, flight, width, height);
+        drawConflicts(g, width, height);
+        for (FlightSnapshot flight : flights) drawFlight(g, flight, width, height);
         drawInstruments(g, width, height);
 
         if (picker != null) {
@@ -143,7 +151,7 @@ public final class RadarView extends Region {
     private void drawScope(GraphicsContext g, double width, double height) {
         double cx = width / 2;
         double cy = height / 2;
-        double radius = Math.min(width, height) * .46;
+        double radius = scopeRadius();
 
         g.setStroke(RING);
         g.setLineWidth(.8);
@@ -183,25 +191,23 @@ public final class RadarView extends Region {
         g.setTextAlign(TextAlignment.LEFT);
     }
 
-    private void drawConflict(GraphicsContext g, double width, double height) {
-        List<Flight> conflicts = flights.stream().filter(f -> f.conflict).toList();
-        if (conflicts.size() < 2) return;
-        int selectedIndex = conflicts.indexOf(selected);
-        int annotatedPair = selectedIndex >= 0 && selectedIndex / 2 * 2 + 1 < conflicts.size()
-                ? selectedIndex / 2 * 2 : 0;
-        double cx = 0, cy = 0;
-        for (int i = 0; i + 1 < conflicts.size(); i += 2) {
-            Flight a = conflicts.get(i);
-            Flight b = conflicts.get(i + 1);
-            double ax = screenX(a.x), ay = screenY(a.y);
-            double bx = screenX(b.x), by = screenY(b.y);
-            double[] cpa = intersection(a, b);
-            double pairX = screenX(cpa[0]), pairY = screenY(cpa[1]);
+    private void drawConflicts(GraphicsContext g, double width, double height) {
+        if (conflicts.isEmpty()) return;
+        ConflictSnapshot focused = conflicts.stream()
+                .filter(c -> Objects.equals(c.callsignA(), selectedCallsign) || Objects.equals(c.callsignB(), selectedCallsign))
+                .findFirst()
+                .orElse(conflicts.getFirst());
+
+        double focusedX = 0, focusedY = 0;
+        for (ConflictSnapshot conflict : conflicts) {
+            FlightSnapshot a = findByCallsign(conflict.callsignA());
+            FlightSnapshot b = findByCallsign(conflict.callsignB());
+            double pairX = screenX(conflict.cpaXNm()), pairY = screenY(conflict.cpaZNm());
             g.setStroke(Color.web("#ed2863", .72));
             g.setLineWidth(1.1);
             g.setLineDashes(5, 5);
-            g.strokeLine(ax, ay, pairX, pairY);
-            g.strokeLine(bx, by, pairX, pairY);
+            if (a != null) g.strokeLine(screenX(a.xNm()), screenY(a.zNm()), pairX, pairY);
+            if (b != null) g.strokeLine(screenX(b.xNm()), screenY(b.zNm()), pairX, pairY);
             g.setLineDashes();
             g.setFill(Color.web("#ed2863", .075));
             g.fillOval(pairX - 21, pairY - 21, 42, 42);
@@ -209,37 +215,37 @@ public final class RadarView extends Region {
             g.strokeOval(pairX - 21, pairY - 21, 42, 42);
             g.strokeLine(pairX - 6, pairY - 6, pairX + 6, pairY + 6);
             g.strokeLine(pairX - 6, pairY + 6, pairX + 6, pairY - 6);
-            if (i == annotatedPair) {
-                cx = pairX;
-                cy = pairY;
+            if (conflict == focused) {
+                focusedX = pairX;
+                focusedY = pairY;
             }
         }
 
-        // A single callout keeps dense traffic readable; selecting a conflict changes its focus.
-        double labelWidth = 118;
-        double lx = clamp(cx + 28, 8, width - labelWidth - 8);
-        double ly = clamp(cy + 1, 28, height - 58);
+        double labelWidth = 132;
+        double lx = clamp(focusedX + 28, 8, width - labelWidth - 8);
+        double ly = clamp(focusedY + 1, 28, height - 58);
         g.setFill(Color.web("#39172e", .86));
         g.fillRoundRect(lx, ly, labelWidth, 42, 3, 3);
         g.setStroke(Color.web("#ed2863", .35));
         g.strokeRoundRect(lx, ly, labelWidth, 42, 3, 3);
         g.setFont(Font.font("Consolas", 10));
         g.setFill(RED);
-        g.fillText("CPA  /  01:08", lx + 9, ly + 16);
+        int secs = Math.max(0, focused.timeToCpaSec());
+        g.fillText(String.format("CPA  /  %02d:%02d", secs / 60, secs % 60), lx + 9, ly + 16);
         g.setFont(Font.font("Consolas", 9));
         g.setFill(Color.web("#d1a0af"));
-        g.fillText("0.8 NM · 400 FT", lx + 9, ly + 31);
+        g.fillText(String.format(Locale.US, "%.1f NM · %d FT", focused.minHorizontalNm(), focused.minVerticalFt()), lx + 9, ly + 31);
     }
 
-    private void drawFlight(GraphicsContext g, Flight flight, double width, double height) {
-        double x = screenX(flight.x), y = screenY(flight.y);
+    private void drawFlight(GraphicsContext g, FlightSnapshot flight, double width, double height) {
+        double x = screenX(flight.xNm()), y = screenY(flight.zNm());
         if (x < -20 || x > width + 20 || y < -20 || y > height + 20) return;
-        Color color = flight.conflict ? RED : CYAN;
-        boolean isSelected = flight == selected;
-        double heading = Math.toRadians(flight.heading - 90);
+        Color color = flight.conflict() ? RED : CYAN;
+        boolean isSelected = Objects.equals(flight.callsign(), selectedCallsign);
+        double heading = Math.toRadians(flight.headingDeg() - 90);
         double dx = Math.cos(heading), dy = Math.sin(heading);
 
-        g.setStroke(flight.conflict ? Color.web("#ed2863", .32) : Color.web("#00dbc1", .22));
+        g.setStroke(flight.conflict() ? Color.web("#ed2863", .32) : Color.web("#00dbc1", .22));
         g.setLineWidth(.8);
         g.setLineDashes(3, 5);
         g.strokeLine(x, y, x + dx * 65, y + dy * 65);
@@ -261,7 +267,11 @@ public final class RadarView extends Region {
             g.setStroke(color.deriveColor(0, 1, 1, .65));
             g.setLineWidth(1);
             g.setLineDashes(7, 6);
-            g.strokeLine(x - dx * 140, y - dy * 140, x + dx * 190, y + dy * 190);
+            if (flight.destinationInsideRadar() && flight.assignedHeadingDeg() == null) {
+                g.strokeLine(x, y, screenX(flight.destXNm()), screenY(flight.destZNm()));
+            } else {
+                g.strokeLine(x - dx * 140, y - dy * 140, x + dx * 190, y + dy * 190);
+            }
             g.setLineDashes();
             for (int i = 1; i <= 3; i++) {
                 double tx = x + dx * i * 58, ty = y + dy * i * 58;
@@ -271,7 +281,7 @@ public final class RadarView extends Region {
 
         g.save();
         g.translate(x, y);
-        g.rotate(flight.heading);
+        g.rotate(flight.headingDeg());
         g.setStroke(color);
         g.setFill(color.deriveColor(0, 1, 1, .12));
         g.setLineWidth(1.05);
@@ -297,7 +307,7 @@ public final class RadarView extends Region {
         g.stroke();
         g.restore();
 
-        if (flights.size() > 18 && !isSelected && !flight.conflict) return;
+        if (flights.size() > 18 && !isSelected && !flight.conflict()) return;
         double lx = x + 16;
         double ly = y + 17;
         if (lx + 89 > width - 7) lx = x - 92;
@@ -306,12 +316,12 @@ public final class RadarView extends Region {
         ly = Math.max(20, ly);
         g.setFont(Font.font("Consolas", FontWeight.BOLD, 11));
         g.setFill(color);
-        g.fillText(flight.callsign, lx, ly);
+        g.fillText(flight.callsign(), lx, ly);
         g.setFont(Font.font("Consolas", 9));
         g.setFill(Color.web("#a6b9c8"));
-        g.fillText(String.format("%,d FT", flight.altitude), lx, ly + 13);
+        g.fillText(String.format(Locale.US, "%,d FT", flight.altitudeFt()), lx, ly + 13);
         g.setFill(MUTED);
-        g.fillText(flight.speed + " KT", lx, ly + 25);
+        g.fillText(flight.speedKt() + " KT", lx, ly + 25);
     }
 
     private void drawInstruments(GraphicsContext g, double width, double height) {
@@ -322,7 +332,7 @@ public final class RadarView extends Region {
         g.fillText("51°28′ N   000°27′ W", 15, 31);
         g.setTextAlign(TextAlignment.RIGHT);
         g.fillText(String.format("%02d NM", range), width - 14, 18);
-        g.fillText("LAST SWEEP  0.8 S", width - 14, height - 14);
+        g.fillText("LAST SWEEP  0.5 S", width - 14, height - 14);
         g.setTextAlign(TextAlignment.LEFT);
         g.setStroke(MUTED.deriveColor(0, 1, 1, .7));
         g.setLineWidth(.8);
@@ -347,11 +357,11 @@ public final class RadarView extends Region {
         }
     }
 
-    private Flight hitFlight(double x, double y) {
-        Flight nearest = null;
+    private FlightSnapshot hitFlight(double x, double y) {
+        FlightSnapshot nearest = null;
         double nearestDistance = 20;
-        for (Flight flight : flights) {
-            double distance = Math.hypot(screenX(flight.x) - x, screenY(flight.y) - y);
+        for (FlightSnapshot flight : flights) {
+            double distance = Math.hypot(screenX(flight.xNm()) - x, screenY(flight.zNm()) - y);
             if (distance < nearestDistance) {
                 nearest = flight;
                 nearestDistance = distance;
@@ -360,33 +370,27 @@ public final class RadarView extends Region {
         return nearest;
     }
 
-    private double[] intersection(Flight a, Flight b) {
-        double adx = Math.sin(Math.toRadians(a.heading));
-        double ady = -Math.cos(Math.toRadians(a.heading));
-        double bdx = Math.sin(Math.toRadians(b.heading));
-        double bdy = -Math.cos(Math.toRadians(b.heading));
-        double determinant = adx * bdy - ady * bdx;
-        if (Math.abs(determinant) > .001) {
-            double t = ((b.x - a.x) * bdy - (b.y - a.y) * bdx) / determinant;
-            if (t >= 0 && t < 1) return new double[]{a.x + adx * t, a.y + ady * t};
+    private FlightSnapshot findByCallsign(String callsign) {
+        for (FlightSnapshot flight : flights) {
+            if (Objects.equals(flight.callsign(), callsign)) return flight;
         }
-        return new double[]{(a.x + b.x) / 2, (a.y + b.y) / 2};
+        return null;
     }
 
-    private double screenX(double normalized) {
-        return canvas.getWidth() / 2 + (normalized - .5) * worldWidth();
+    private double scopeRadius() {
+        return Math.max(1, Math.min(canvas.getWidth(), canvas.getHeight()) * .46);
     }
 
-    private double screenY(double normalized) {
-        return canvas.getHeight() / 2 + (normalized - .5) * worldHeight();
+    private double pixelsPerNm() {
+        return scopeRadius() / range;
     }
 
-    private double worldWidth() {
-        return Math.max(1, canvas.getWidth() - 72) * BASE_RANGE / range;
+    private double screenX(double xNm) {
+        return canvas.getWidth() / 2 + xNm * pixelsPerNm();
     }
 
-    private double worldHeight() {
-        return Math.max(1, canvas.getHeight() - 70) * BASE_RANGE / range;
+    private double screenY(double zNm) {
+        return canvas.getHeight() / 2 + zNm * pixelsPerNm();
     }
 
     private static double clamp(double value, double min, double max) {

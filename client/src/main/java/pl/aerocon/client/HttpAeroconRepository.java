@@ -115,7 +115,46 @@ public final class HttpAeroconRepository implements AeroconRepository {
         HttpResponse<String> response = send("POST", "/api/incidents/" + id + "/acknowledge", null);
         ensureSuccess(response);
     }
+    public SimulationSnapshot fetchSimulationState(){
+        HttpResponse<String> response = send("GET", "/api/simulation/state", null);
+        ensureSuccess(response);
+        SimulationSnapshot snap = readJson(response.body(), SimulationSnapshot.class);
+        return snap;
+    }
 
+    public SimulationSnapshot controlSimulation(SimulationControlRequest request){
+        HttpResponse<String> response = send("POST", "/api/simulation/control", request);
+        ensureSuccess(response);
+        return readJson(response.body(), SimulationSnapshot.class);
+    }
+
+    public SimulationSnapshot addFlight(AddFlightRequest request){
+        HttpResponse<String> response = send("POST", "/api/simulation/flights", request);
+        ensureSuccess(response);
+        return readJson(response.body(), SimulationSnapshot.class);
+    }
+
+    public SimulationSnapshot generateTraffic(GenerateTrafficRequest request){
+        HttpResponse<String> response = send("POST", "/api/simulation/generate", request);
+        ensureSuccess(response);
+        return readJson(response.body(), SimulationSnapshot.class);
+    }
+
+    public SimulationSnapshot assignVector(String callsign, Integer headingDeg){
+        HttpResponse<String> response = send("POST", "/api/simulation/flights/" + callsign + "/vector", new AssignVectorRequest(headingDeg));
+        ensureSuccess(response);
+        return readJson(response.body(), SimulationSnapshot.class);
+    }
+    public void logout(){
+        try {
+            if (authToken != null) {
+                HttpResponse<String> response = send("POST", "/api/auth/logout", null);
+                ensureSuccess(response);
+            }
+        } finally {
+            this.authToken = null;
+        }
+    }
 
     private URI uri(String path) {
         return URI.create(baseUrl + path);
