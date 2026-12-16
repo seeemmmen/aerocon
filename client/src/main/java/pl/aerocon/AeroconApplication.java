@@ -41,9 +41,8 @@ import javafx.stage.Stage;
 import javafx.util.Duration;
 import pl.aerocon.model.Flight;
 import pl.aerocon.model.Operator;
+import pl.aerocon.client.HttpAeroconRepository;
 import pl.aerocon.data.AeroconRepository;
-import pl.aerocon.data.DatabaseConfig;
-import pl.aerocon.data.JdbcAeroconRepository;
 import pl.aerocon.ui.AdminView;
 import pl.aerocon.ui.RadarView;
 import pl.aerocon.ui.SimulationDialogs;
@@ -118,13 +117,15 @@ public final class AeroconApplication extends Application {
 
     private void initializeDatabase() {
         databaseReady = false; loginButton.setDisable(true);
-        databaseStatus.setText("Connecting to database…"); retryDatabase.setVisible(false); retryDatabase.setManaged(false);
+        databaseStatus.setText("Connecting to server…"); retryDatabase.setVisible(false); retryDatabase.setManaged(false);
         databaseTask(() -> {
-            AeroconRepository connected = new JdbcAeroconRepository(DatabaseConfig.load());
+            String serverUrl = System.getProperty("aerocon.server.url",
+                    System.getenv().getOrDefault("AEROCON_SERVER_URL", "http://127.0.0.1:7070"));
+            AeroconRepository connected = new HttpAeroconRepository(serverUrl);
             connected.initialize(); return connected;
         }, connected -> {
             repository = connected; databaseReady = true; loginButton.setDisable(false);
-            databaseStatus.setText("● Database connected");
+            databaseStatus.setText("● Server connected");
         }, failure -> {
             databaseStatus.setText(failure.getMessage()); retryDatabase.setVisible(true); retryDatabase.setManaged(true);
         });
@@ -223,9 +224,9 @@ public final class AeroconApplication extends Application {
         });
         submit.setId("login-button"); submit.setMaxWidth(Double.MAX_VALUE); submit.setDefaultButton(true);
         Label authorized = text("♙  Authorized personnel only. Your account must be\n     enabled for the selected role.", "muted", "tiny");
-        databaseStatus = text(databaseReady ? "● Database connected" : "Connecting to database…", "muted", "tiny");
+        databaseStatus = text(databaseReady ? "● Server connected" : "Connecting to server…", "muted", "tiny");
         databaseStatus.setWrapText(true); databaseStatus.setId("database-status");
-        retryDatabase = button("Retry database connection", "text-button", this::initializeDatabase);
+        retryDatabase = button("Retry server connection", "text-button", this::initializeDatabase);
         retryDatabase.setVisible(false); retryDatabase.setManaged(false);
         VBox form = new VBox(20,
             text("01 / OPERATOR ACCESS", "eyebrow", "accent"),

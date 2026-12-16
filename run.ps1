@@ -58,9 +58,13 @@ try {
     Push-Location -LiteralPath $projectDirectory
     try {
         if ($BuildOnly) {
-            & (Join-Path $mavenDirectory 'bin\mvn.cmd') --batch-mode @MavenArguments package
+            & (Join-Path $mavenDirectory 'bin\mvn.cmd') --batch-mode @MavenArguments install
         } else {
-            & (Join-Path $mavenDirectory 'bin\mvn.cmd') --batch-mode @MavenArguments compile javafx:run
+            & (Join-Path $mavenDirectory 'bin\mvn.cmd') --batch-mode @MavenArguments install -DskipTests
+            if ($LASTEXITCODE -ne 0) {
+                throw "Maven exited with code $LASTEXITCODE."
+            }
+            & (Join-Path $mavenDirectory 'bin\mvn.cmd') --batch-mode @MavenArguments -pl client javafx:run
         }
         if ($LASTEXITCODE -ne 0) {
             throw "Maven exited with code $LASTEXITCODE."
