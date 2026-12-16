@@ -176,6 +176,13 @@ public final class JdbcAeroconRepository implements AeroconRepository {
         } catch (SQLException ex) { throw failure(ex); }
     }
 
+    @Override public void resolveIncident(long id) {
+        try (Connection connection = connect(); PreparedStatement update = connection.prepareStatement("UPDATE incidents SET status='Resolved' WHERE id=?")) {
+            update.setLong(1, id);
+            update.executeUpdate();
+        } catch (SQLException ex) { throw failure(ex); }
+    }
+
     private Operator findOperator(Connection connection, long id) throws SQLException {
         try (PreparedStatement query = connection.prepareStatement("SELECT * FROM operators WHERE id=?")) {
             query.setLong(1, id); try (ResultSet result = query.executeQuery()) {

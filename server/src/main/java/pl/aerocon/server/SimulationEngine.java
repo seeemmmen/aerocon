@@ -105,15 +105,20 @@ public final class SimulationEngine implements AutoCloseable {
     private boolean stepTrack(Track track, double dtSec) {
         if (track.assignedHeadingDeg != null){
             track.headingDeg = track.assignedHeadingDeg;
-            if (track.conflictAnchorX != null && track.conflictAnchorZ != null){
+            track.vectorElapsedSec += dtSec;
+            boolean passedAnchor = false;
+            if (track.conflictAnchorX != null && track.conflictAnchorZ != null && track.conflictDirX != null && track.conflictDirZ != null){
                 double passed = (track.xNm - track.conflictAnchorX) * track.conflictDirX + (track.zNm - track.conflictAnchorZ) * track.conflictDirZ;
-                if (passed > 5.0 && !track.conflict){
-                    track.assignedHeadingDeg = null;
-                    track.conflictDirX = null;
-                    track.conflictDirZ = null;
-                    track.conflictAnchorZ = null;
-                    track.conflictAnchorX = null;
-                }
+                passedAnchor = passed > 1.5;
+            }
+            if (!track.conflict && (passedAnchor || track.vectorElapsedSec >= 70.0)){
+                track.assignedHeadingDeg = null;
+                track.conflictDirX = null;
+                track.conflictDirZ = null;
+                track.conflictAnchorZ = null;
+                track.conflictAnchorX = null;
+                track.vectorElapsedSec = 0.0;
+                track.headingDeg = track.baseHeadingDeg;
             }
         }
         double rad = Math.toRadians(track.headingDeg);
@@ -221,7 +226,15 @@ public final class SimulationEngine implements AutoCloseable {
         while (it.hasNext()){
             var entry = it.next();
             if (!currentPairs.contains(entry.getKey())){
-                blackBox.logEvent("CONFLICT_RESOLVED", Map.of("pair", entry.getKey(), "incident", entry.getValue().incidentId));
+                ActiveConflict conflict = entry.getValue();
+                boolean collided = collidedCallsigns.contains(conflict.callsignA) || collidedCallsigns.contains(conflict.callsignB);
+                boolean handled = !collided && (conflict.acknowledged || conflict.vectored);
+                if (handled) {
+                    repository.resolveIncident(conflict.incidentId);
+                    blackBox.logEvent("CONFLICT_RESOLVED", Map.of("pair", entry.getKey(), "incident", conflict.incidentId));
+                } else {
+                    blackBox.logEvent("CONFLICT_UNHANDLED", Map.of("pair", entry.getKey(), "incident", conflict.incidentId));
+                }
                 it.remove();
             }
         }
@@ -371,11 +384,12 @@ public final class SimulationEngine implements AutoCloseable {
                     target.conflictAnchorZ = c.cpaZNm;
                     target.conflictDirX = Math.sin(oldRad);
                     target.conflictDirZ = -Math.cos(oldRad);
-                    break;
+                    c.vectored = true;
                 }
             }
             target.assignedHeadingDeg = headingDeg;
             target.headingDeg = headingDeg;
+            target.vectorElapsedSec = 0.0;
         }
         detectConflicts();
         blackBox.logEvent("COMMAND", Map.of(
@@ -423,6 +437,8 @@ public final class SimulationEngine implements AutoCloseable {
         Double conflictAnchorX, conflictAnchorZ, conflictDirX, conflictDirZ;
         String phase = "CRUISE";
         boolean conflict;
+        double baseHeadingDeg;
+        double vectorElapsedSec;
 
         Track(String callsign, String airline, String type, String origin, String destination,
               int altitudeFt, int speedKt, int headingDeg, String squawk,
@@ -441,6 +457,7 @@ public final class SimulationEngine implements AutoCloseable {
             this.destinationInsideRadar = destinationInsideRadar;
             this.destXNm = destXNm;
             this.destZNm = destZNm;
+            this.baseHeadingDeg = headingDeg;
         }
 
         FlightSnapshot toSnapshot() {
@@ -465,6 +482,8 @@ public final class SimulationEngine implements AutoCloseable {
         double cpaXNm;
         double cpaZNm;
         boolean acknowledged;
+        boolean vectored;
+
 
         ActiveConflict(long incidentId, String sourceKey, String callsignA, String callsignB) {
             this.incidentId = incidentId;

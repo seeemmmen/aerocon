@@ -17,5 +17,6 @@ public interface AeroconRepository extends AutoCloseable {
     List<Incident> findIncidents();
     Incident recordConflict(String sourceKey, String callsignA, String callsignB);
     void acknowledgeIncident(long id, String actorUsername);
+    default void resolveIncident(long id) { }
     @Override default void close() { }
 }
