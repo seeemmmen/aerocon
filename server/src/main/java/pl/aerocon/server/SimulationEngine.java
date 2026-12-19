@@ -41,12 +41,14 @@ public final class SimulationEngine implements AutoCloseable {
     private int playbackSpeed = 1;
     private double elapsedSeconds = 18 * 60 + 42;
     private String scenario = "London upper airspace";
+    private record CpaMetrics(double tCpa, double dMin, double vMin, double cpaX, double cpaZ, double currentDist){}
 
     public SimulationEngine(AeroconRepository repository, BlackBoxLogger blackBox) {
         this.repository = repository;
         this.blackBox = blackBox;
         this.sessionId = blackBox.sessionId();
         loadDemoTracks();
+        detectConflicts();
         publishSnapshot();
     }
 
@@ -83,43 +85,40 @@ public final class SimulationEngine implements AutoCloseable {
     private synchronized void tick() {
         if (!running) return;
         for (int i = 1; i <= playbackSpeed; i++){
+
             Iterator<Track> it = tracks.iterator();
             while (it.hasNext()) {
                 Track t = it.next();
                 stepTrack(t, 1.0);
-                Map<String, Object> info = new HashMap<>();
+
                 String callsign = t.callsign;
-                info.put(callsign,t.toSnapshot());
-                blackBox.logEvent(t.phase, info);
                 if (t.phase.equals("LANDED") || t.phase.equals("EXITED")) {
+                    Map<String, Object> info = new HashMap<>();
+                    info.put(callsign,t.toSnapshot());
+                    blackBox.logEvent(t.phase, info);
                     it.remove();
                 }
             }
             elapsedSeconds += 1.0;
+            detectConflicts();
+            publishSnapshot();
+            blackBox.logTick(latestSnapshot.get());
         }
-        detectConflicts();
-        publishSnapshot();
-        blackBox.logTick(latestSnapshot.get());
+        blackBox.flush();
     }
 
     private boolean stepTrack(Track track, double dtSec) {
         if (track.assignedHeadingDeg != null){
-            track.headingDeg = track.assignedHeadingDeg;
-            track.vectorElapsedSec += dtSec;
-            boolean passedAnchor = false;
-            if (track.conflictAnchorX != null && track.conflictAnchorZ != null && track.conflictDirX != null && track.conflictDirZ != null){
-                double passed = (track.xNm - track.conflictAnchorX) * track.conflictDirX + (track.zNm - track.conflictAnchorZ) * track.conflictDirZ;
-                passedAnchor = passed > 1.5;
-            }
-            if (!track.conflict && (passedAnchor || track.vectorElapsedSec >= 70.0)){
+            if (track.autoResumeOnClear && !track.conflict && canSafelyResume(track)){
                 track.assignedHeadingDeg = null;
-                track.conflictDirX = null;
-                track.conflictDirZ = null;
-                track.conflictAnchorZ = null;
-                track.conflictAnchorX = null;
-                track.vectorElapsedSec = 0.0;
-                track.headingDeg = track.baseHeadingDeg;
+                track.autoResumeOnClear = false;
+                track.headingDeg = nominalHeading(track);
             }
+            else{
+
+                track.headingDeg = track.assignedHeadingDeg;
+            }
+
         }
         double rad = Math.toRadians(track.headingDeg);
         double distNm = (track.speedKt / 3600.0) * dtSec;
@@ -154,7 +153,30 @@ public final class SimulationEngine implements AutoCloseable {
 
         return true;
     }
+    private static CpaMetrics computeCpa(Track a, double headingADeg, Track b, double headingBDeg){
+        double rx = b.xNm - a.xNm;
+        double rz = b.zNm - a.zNm;
+        double vMin = Math.abs(a.altitudeFt - b.altitudeFt);
+        double currentDistNm = Math.hypot(rx, rz);
+        double radA = Math.toRadians(headingADeg);
+        double speedA = a.speedKt / 3600.0;
+        double vax = speedA * Math.sin(radA);
+        double vaz = -speedA * Math.cos(radA);
+        double radB = Math.toRadians(headingBDeg);
+        double speedB = b.speedKt/3600.0;
+        double vbx = speedB * Math.sin(radB);
+        double vbz = speedB * -Math.cos(radB);
+        double vx = vbx - vax;
+        double vz = vbz - vaz;
+        double v2 = vx*vx + vz*vz;
+        double v1 = rx * vx + rz * vz;
+            double tCpa = v2 < 1e-9 ? 0.0 : Math.clamp(-v1 / v2, 0.0, CPA_HORIZON_SEC);
+        double dMin = Math.hypot(rx + vx * tCpa, rz + vz * tCpa);
+        double cpaX = (a.xNm + vax * tCpa + b.xNm + vbx * tCpa) / 2.0;;
+        double cpaZ = (a.zNm + vaz * tCpa + b.zNm + vbz * tCpa) / 2.0;
+        return new CpaMetrics(tCpa, dMin, vMin, cpaX, cpaZ, currentDistNm);
 
+    }
     private void detectConflicts() {
         for (Track t : tracks){
             t.conflict = false;
@@ -165,40 +187,18 @@ public final class SimulationEngine implements AutoCloseable {
             for (int j = i+1; j < tracks.size(); j++){
                 Track a = tracks.get(i);
                 Track b = tracks.get(j);
-                double rx = b.xNm - a.xNm;
-                double rz = b.zNm - a.zNm;
-                double vMin = Math.abs(a.altitudeFt - b.altitudeFt);
-                double currentDistNm = Math.hypot(rx, rz);
-                if (currentDistNm <= 0.2 && vMin < 300.0) {
+                CpaMetrics m = computeCpa(a, a.headingDeg, b, b.headingDeg);
+                if (m.currentDist() <= 0.2 && m.vMin() < 300.0){
                     collidedCallsigns.add(a.callsign);
                     collidedCallsigns.add(b.callsign);
                     a.phase = "COLLISION";
-                    b.phase = "COLLISION";
-                    blackBox.logEvent("COLLISION", Map.of(
-                            "callsignA", a.callsign,
-                            "callsignB", b.callsign,
-                            "distanceNm", currentDistNm,
-                            "verticalFt", (int) Math.round(vMin),
-                            "flightA", a.toSnapshot(),
-                            "flightB", b.toSnapshot()
-                    ));
+                    b.phase  = "COLLISION";
+                    double distanceNm = m.currentDist();
+                    double verticalFt = (int) Math.round(m.vMin());
+                    blackBox.logEvent("COLLISION", Map.of("Plane a:", a.toSnapshot(), "Plane b", b.toSnapshot(), "dist", distanceNm, "vert", verticalFt));
                     continue;
                 }
-                double radA = Math.toRadians(a.headingDeg);
-                double speedA = a.speedKt / 3600.0;
-                double vax = speedA * Math.sin(radA);
-                double vaz = -speedA * Math.cos(radA);
-                double radB = Math.toRadians(b.headingDeg);
-                double speedB = b.speedKt/3600.0;
-                double vbx = speedB * Math.sin(radB);
-                double vbz = speedB * -Math.cos(radB);
-                double vx = vbx - vax;
-                double vz = vbz - vaz;
-                double v2 = vx*vx + vz*vz;
-                double v1 = rx * vx + rz * vz;
-                double tCpa = v2 < 1e-9 ? 0.0 : Math.clamp(-v1 / v2, 0.0, CPA_HORIZON_SEC);
-                double dMin = Math.hypot(rx + vx * tCpa, rz + vz * tCpa);
-                if (dMin < MIN_HORIZONTAL_SEP_NM && vMin < MIN_VERTICAL_SEP_FT){
+                if (m.dMin < MIN_HORIZONTAL_SEP_NM && m.vMin < MIN_VERTICAL_SEP_FT){
                     a.conflict = true; b.conflict = true;
                     String pairKey = Stream.of(a.callsign, b.callsign).sorted().collect(Collectors.joining("/"));
                     currentPairs.add(pairKey);
@@ -210,11 +210,11 @@ public final class SimulationEngine implements AutoCloseable {
                         blackBox.logEvent("CONFLICT_OPENED", Map.of("pair", pairKey, "incident", incident.id()));
                     }
                     ActiveConflict conflict = activeConflicts.get(pairKey);
-                    conflict.timeToCpaSec = (int) Math.round(tCpa);
-                    conflict.minHorizontalNm = dMin;
-                    conflict.minVerticalFt = (int) Math.round(vMin);
-                    conflict.cpaXNm = (a.xNm + vax * tCpa + b.xNm + vbx * tCpa) / 2.0;
-                    conflict.cpaZNm = (a.zNm + vaz * tCpa + b.zNm + vbz * tCpa) / 2.0;
+                    conflict.timeToCpaSec = (int) Math.round(m.tCpa);
+                    conflict.minHorizontalNm = m.dMin;
+                    conflict.minVerticalFt = (int) Math.round(m.vMin);
+                    conflict.cpaXNm = m.cpaX;
+                    conflict.cpaZNm = m.cpaZ;
 
                 }
             }
@@ -240,7 +240,29 @@ public final class SimulationEngine implements AutoCloseable {
         }
 
     }
+    private static double nominalHeading(Track track){
+        if (!track.destinationInsideRadar){
+            return track.baseHeadingDeg;
 
+        }
+        double dx = track.destXNm - track.xNm;
+        double dz = track.destZNm - track.zNm;
+        return (Math.toDegrees(Math.atan2(dx, -dz)) % 360.0 + 360.0) % 360.0;
+    }
+    private boolean canSafelyResume(Track track){
+        double candidateHeading = nominalHeading(track);
+        for (Track other : tracks){
+            if (other == track){
+                continue;
+            }
+            CpaMetrics m = computeCpa(track, candidateHeading, other, other.headingDeg);
+            double min = MIN_HORIZONTAL_SEP_NM + 0.5;
+            if (m.vMin() < MIN_VERTICAL_SEP_FT && (m.dMin() < min || m.currentDist() < min)){
+                return false;
+            }
+        }
+        return true;
+    }
     public synchronized SimulationSnapshot control(SimulationControlRequest request, String actorUsername) {
         if (request.running() != null){
             this.running = request.running();
@@ -355,41 +377,33 @@ public final class SimulationEngine implements AutoCloseable {
         if (headingDeg != null && (headingDeg < 0 || headingDeg > 359)) {
             throw new DataAccessException("Heading must be between 0 and 359 degrees.");
         }
+
         Track target = null;
         for (Track t : tracks){
             if (t.callsign.equalsIgnoreCase(callsign)){
                 target = t;
+
+
             }
         }
         if (target == null){
             throw new DataAccessException("Flight not found: " + callsign);
         }
         if (headingDeg == null){
-
-                    target.assignedHeadingDeg = null;
-                    target.conflictAnchorX = null;
-                    target.conflictAnchorZ = null;
-                    target.conflictDirZ = null;
-                    target.conflictDirX = null;
-
-
+            target.assignedHeadingDeg = null;
+            target.autoResumeOnClear = false;
+            target.headingDeg = nominalHeading(target);
         }
-
-        else {
-
+        else{
+            boolean avoiding = target.conflict || !canSafelyResume(target);
+            target.autoResumeOnClear = target.autoResumeOnClear || avoiding;;
             for (ActiveConflict c : activeConflicts.values()) {
-                if (c.callsignA.equals(target.callsign) || c.callsignB.equals(target.callsign)) {
-                    double oldRad = Math.toRadians(target.headingDeg);
-                    target.conflictAnchorX = c.cpaXNm;
-                    target.conflictAnchorZ = c.cpaZNm;
-                    target.conflictDirX = Math.sin(oldRad);
-                    target.conflictDirZ = -Math.cos(oldRad);
+                if (c.callsignA.equals(target.callsign) || c.callsignB.equals(target.callsign)){
                     c.vectored = true;
                 }
             }
             target.assignedHeadingDeg = headingDeg;
             target.headingDeg = headingDeg;
-            target.vectorElapsedSec = 0.0;
         }
         detectConflicts();
         blackBox.logEvent("COMMAND", Map.of(
@@ -434,11 +448,10 @@ public final class SimulationEngine implements AutoCloseable {
         final boolean destinationInsideRadar;
         final double destXNm, destZNm;
         Integer assignedHeadingDeg;
-        Double conflictAnchorX, conflictAnchorZ, conflictDirX, conflictDirZ;
         String phase = "CRUISE";
         boolean conflict;
+        boolean autoResumeOnClear;
         double baseHeadingDeg;
-        double vectorElapsedSec;
 
         Track(String callsign, String airline, String type, String origin, String destination,
               int altitudeFt, int speedKt, int headingDeg, String squawk,

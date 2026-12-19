@@ -47,12 +47,17 @@ public final class BlackBoxLogger implements AutoCloseable {
             String json = mapper.writeValueAsString(Map.of("ts", Instant.now().toString(), "type", "TICK", "snapshot", snapshot));
             writer.write(json);
             writer.newLine();
-            writer.flush();
         } catch (IOException ex) {
             throw new RuntimeException(ex);
         }
     }
-
+    public synchronized void flush(){
+        try{
+            writer.flush();
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
     public synchronized void logEvent(String type, Map<String, Object> details) {
         try {
             String json = mapper.writeValueAsString(Map.of("ts", Instant.now().toString(), "type", type, "details", details == null ? Map.of() : details));
